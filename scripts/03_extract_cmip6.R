@@ -11,7 +11,7 @@ library(parallel)
 library(tictoc)
 
 source("config.R")
-source("R/extract_br_dwgd.R") # as_sf_polygons()
+source("R/extract_br_dwgd.R") # as_sf_polygons(), align_polygons_crs()
 source("R/extract_cmip6.R")
 
 years <- CONFIG$years_cmip6
@@ -55,7 +55,7 @@ for (i in seq_along(models)) {
     raw_dir  = PATHS$cmip6_raw,
     model    = model,
     level    = "regional",
-    mc.cores = CONFIG$ncores,
+    mc.cores = CONFIG$ncores_extract,
     label    = sprintf("CMIP6 regional [%d/%d] %s", i, length(models), model)
   ) |> bind_rows()
 
@@ -81,7 +81,7 @@ for (i in seq_along(models)) {
     model      = model,
     level      = "municipal",
     output_dir = municipal_out_dir,
-    mc.cores   = CONFIG$ncores,
+    mc.cores   = CONFIG$ncores_extract,
     label      = sprintf("CMIP6 municipal [%d/%d] %s", i, length(models), model)
   )
   gc()

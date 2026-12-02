@@ -2,7 +2,12 @@
 # Uses area-weighted mean (`fun = "mean"`) for spatial aggregation across polygons.
 # Converts Kelvin -> Celsius for tasmin/tasmax and kg m-2 s-1 -> mm/day for pr.
 
-extract_cmip6_var <- function(var_name, year, polygons, raw_dir, model) {
+extract_cmip6_var <- function(var_name,
+                              year,
+                              polygons,
+                              raw_dir,
+                              model,
+                              max_cells_in_memory = 1e8) {
   nc_file <- file.path(
     raw_dir,
     model,
@@ -15,31 +20,21 @@ extract_cmip6_var <- function(var_name, year, polygons, raw_dir, model) {
   }
 
   rst <- terra::rast(nc_file)
-  timestamps <- as.character(terra::time(rst))
-  meta_names <- names(sf::st_drop_geometry(polygons))
-  n_meta <- length(meta_names)
+  # Read timestamps directly without assigning to names(rst), avoiding layer-name
+  # collisions on 360-day calendars (e.g., HadGEM3-GC31-MM).
+  dates <- lubridate::as_date(as.character(terra::time(rst)))
+  polygons <- align_polygons_crs(polygons, sf::st_crs(rst))
 
-  # HadGEM3-GC31-MM uses a 360-day calendar whose raw timestamps can collide
-  # when assigned directly to raster layer names before extraction.
-  if (model == "HadGEM3-GC31-MM") {
-    extracted <- exactextractr::exact_extract(
-      rst,
-      polygons,
-      fun = "mean",
-      append_cols = meta_names,
-      progress = FALSE
-    )
-    names(extracted)[(n_meta + 1):ncol(extracted)] <- timestamps
-  } else {
-    names(rst) <- timestamps
-    extracted <- exactextractr::exact_extract(
-      rst,
-      polygons,
-      fun = "mean",
-      append_cols = meta_names,
-      progress = FALSE
-    )
-  }
+  extracted <- exactextractr::exact_extract(
+    rst,
+    polygons,
+    fun = "mean",
+    force_df = TRUE,
+    progress = FALSE,
+    max_cells_in_memory = max_cells_in_memory
+  )
+
+  vals <- as.vector(t(as.matrix(extracted)))
 
   col_name <- switch(
     var_name,
@@ -49,24 +44,13 @@ extract_cmip6_var <- function(var_name, year, polygons, raw_dir, model) {
     stop("Unsupported CMIP6 variable: ", var_name, call. = FALSE)
   )
 
-  df <- extracted |>
-    tidyr::pivot_longer(
-      cols = -seq_len(n_meta),
-      names_to = "DATE",
-      values_to = col_name
-    ) |>
-    dplyr::mutate(
-      DATE = stringr::str_remove(DATE, "^mean\\."),
-      DATE = lubridate::as_date(DATE)
-    )
-
   if (col_name %in% c("TMIN", "TMAX")) {
-    df[[col_name]] <- df[[col_name]] - 273.15
+    vals <- vals - 273.15
   } else if (col_name == "PREC") {
-    df[[col_name]] <- df[[col_name]] * 86400
+    vals <- vals * 86400
   }
 
-  df
+  list(dates = dates, values = vals)
 }
 
 extract_cmip6_year <- function(year,
@@ -75,7 +59,8 @@ extract_cmip6_year <- function(year,
                                model,
                                level = c("regional", "municipal"),
                                prec_only_models = CONFIG$cmip6_prec_only_models,
-                               output_dir = NULL) {
+                               output_dir = NULL,
+                               max_cells_in_memory = 1e8) {
   level <- match.arg(level)
   polygons <- as_sf_polygons(polygons)
 
@@ -85,32 +70,62 @@ extract_cmip6_year <- function(year,
     c("tasmin", "tasmax", "pr")
   }
 
-  var_tables <- lapply(vars, function(v) {
-    extract_cmip6_var(v, year = year, polygons = polygons, raw_dir = raw_dir, model = model)
-  })
-  names(var_tables) <- vars
+  first_nc <- file.path(
+    raw_dir,
+    model,
+    "historical",
+    vars[[1]],
+    sprintf("%s_day_%s_%d.nc", vars[[1]], model, year)
+  )
+  if (file.exists(first_nc)) {
+    polygons <- align_polygons_crs(polygons, sf::st_crs(terra::rast(first_nc)))
+  }
 
-  base_df <- var_tables[[1]]
+  meta <- sf::st_drop_geometry(polygons)
+  n_poly <- nrow(meta)
+
+  col_map <- c(tasmin = "TMIN", tasmax = "TMAX", pr = "PREC")
+  base_dates <- NULL
+  value_cols <- vector("list", length(vars))
+  names(value_cols) <- unname(col_map[vars])
+
+  for (v in vars) {
+    res <- extract_cmip6_var(
+      v,
+      year = year,
+      polygons = polygons,
+      raw_dir = raw_dir,
+      model = model,
+      max_cells_in_memory = max_cells_in_memory
+    )
+    if (is.null(base_dates)) {
+      base_dates <- res$dates
+    } else if (!identical(res$dates, base_dates)) {
+      stop(
+        sprintf("Date mismatch in CMIP6 variable '%s' (%s, %d).", v, model, year),
+        call. = FALSE
+      )
+    }
+    value_cols[[col_map[[v]]]] <- res$values
+  }
+
+  n_days <- length(base_dates)
   meta_cols <- switch(
     level,
     regional = tibble::tibble(
-      REGION = base_df$bsca_region,
-      UF     = base_df$name_state,
-      UF_2   = base_df$abbrev_state,
-      DATE   = base_df$DATE
+      REGION = rep(meta$bsca_region, each = n_days),
+      UF     = rep(meta$name_state, each = n_days),
+      UF_2   = rep(meta$abbrev_state, each = n_days),
+      DATE   = rep(base_dates, times = n_poly)
     ),
     municipal = tibble::tibble(
-      REGION       = base_df$bsca_region,
-      MUNICIPALITY = base_df$name_muni,
-      UF           = base_df$name_state,
-      UF_2         = base_df$abbrev_state,
-      DATE         = base_df$DATE
+      REGION       = rep(meta$bsca_region, each = n_days),
+      MUNICIPALITY = rep(meta$name_muni, each = n_days),
+      UF           = rep(meta$name_state, each = n_days),
+      UF_2         = rep(meta$abbrev_state, each = n_days),
+      DATE         = rep(base_dates, times = n_poly)
     )
   )
-
-  col_map <- c(tasmin = "TMIN", tasmax = "TMAX", pr = "PREC")
-  value_cols <- lapply(vars, function(v) var_tables[[v]][[col_map[[v]]]])
-  names(value_cols) <- unname(col_map[vars])
 
   df_year <- dplyr::bind_cols(meta_cols, tibble::as_tibble(value_cols))
 

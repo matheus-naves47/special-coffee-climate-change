@@ -42,13 +42,38 @@ PATHS <- list(
   plots = "output/plots"
 )
 
+# Estimates a safe parallel worker count for memory-intensive raster extraction
+# (~0.6-0.8 GB peak per worker when exact_extract loads a full annual grid).
+detect_extract_cores <- function(max_cores) {
+  env_val <- suppressWarnings(as.integer(Sys.getenv("EXTRACT_NCORES", unset = "")))
+  if (!is.na(env_val) && env_val >= 1L) {
+    return(min(max_cores, env_val))
+  }
+  if (file.exists("/proc/meminfo")) {
+    mem_lines <- readLines("/proc/meminfo", warn = FALSE)
+    total_line <- mem_lines[startsWith(mem_lines, "MemTotal:")]
+    if (length(total_line) == 1L) {
+      total_kb <- suppressWarnings(as.numeric(gsub("[^0-9]", "", total_line)))
+      if (!is.na(total_kb) && total_kb > 0) {
+        total_gb <- total_kb / (1024^2)
+        mem_cap <- max(1L, as.integer(floor(total_gb / 3)))
+        return(min(max_cores, mem_cap))
+      }
+    }
+  }
+  min(max_cores, 2L)
+}
+
 # Analysis parameters ----------------------------------------------------------
-CONFIG <- list(
-  years_br_dwgd = 1961:2024,
-  years_cmip6   = 1961:2014,
-  ncores        = max(1L, parallel::detectCores(logical = TRUE) - 2L),
-  remapping     = "conservative",
-  alpha         = 0.05,
+CONFIG <- local({
+  ncores <- max(1L, parallel::detectCores(logical = TRUE) - 2L)
+  list(
+    years_br_dwgd  = 1961:2024,
+    years_cmip6    = 1961:2014,
+    ncores         = ncores,
+    ncores_extract = detect_extract_cores(ncores),
+    remapping      = "conservative",
+    alpha          = 0.05,
 
   br_dwgd_vars = c("ETo", "pr", "RH", "Rs", "Tmax", "Tmin", "u2"),
 
@@ -87,7 +112,8 @@ CONFIG <- list(
   # Selected Climdex indices for visualization
   temp_climdex_indices = c("TXX", "TNN", "DTR", "TN10P", "TN90P", "TX10P", "TX90P", "WSDI"),
   prec_climdex_indices = c("PRCPTOT", "RX1DAY", "RX5DAY", "R95P", "SDII", "R20MM", "CWD", "CDD")
-)
+  )
+})
 
 # Brazilian states -> macroregions lookup (replaces missing external CSV) ------
 BR_MACROREGIONS <- tibble::tribble(
@@ -192,7 +218,10 @@ mclapply_progress <- function(X, FUN, ..., mc.cores = CONFIG$ncores, label = "Pr
   while (done < n) {
     while (length(jobs) < mc.cores && next_idx <= n) {
       idx <- next_idx
-      job <- parallel::mcparallel(FUN(X[[idx]], ...), silent = TRUE)
+      job <- parallel::mcparallel(
+        list(.mc_ok = TRUE, value = FUN(X[[idx]], ...)),
+        silent = TRUE
+      )
       pid_str <- as.character(job$pid)
       jobs[[pid_str]] <- job
       pid_to_idx[[pid_str]] <- idx
@@ -209,7 +238,14 @@ mclapply_progress <- function(X, FUN, ..., mc.cores = CONFIG$ncores, label = "Pr
           err_msg <- conditionMessage(attr(val, "condition"))
           stop("Parallel worker failed (item ", idx, "): ", err_msg, call. = FALSE)
         }
-        results[idx] <- list(val)
+        if (!is.list(val) || !isTRUE(val$.mc_ok)) {
+          stop(
+            "Parallel worker terminated unexpectedly (item ", idx,
+            ") — possible out-of-memory (OOM) kill. Try reducing mc.cores.",
+            call. = FALSE
+          )
+        }
+        results[idx] <- list(val$value)
         done <- done + 1L
       }
       if (use_cli) {
